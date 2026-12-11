@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -52,10 +53,19 @@ class JobSnapshot:
     idempotency: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def _normalized_key(value: Any) -> str:
-    text = str(value or "").strip()
+@lru_cache(maxsize=4096)
+def _normalized_key_cached(text: str) -> str:
+    text = text.strip()
     text = re.sub(r"(?<!^)(?=[A-Z])", "_", text)
     return re.sub(r"[-\s]+", "_", text).lower()
+
+
+def _normalized_key(value: Any) -> str:
+    # Hot path: every save_snapshot re-sanitizes every key of every job. The
+    # key vocabulary is small and stable (job/request_meta field names), so a
+    # bounded cache removes two regex passes per key per snapshot. Behavior is
+    # identical to the uncached form; maxsize bounds memory for hostile keys.
+    return _normalized_key_cached(str(value or ""))
 
 
 def _is_json_scalar(value: Any) -> bool:
