@@ -2569,7 +2569,7 @@ def build_browser_response_payload(job, route, tool_choice="auto"):
     return dataclasses.asdict(response), result_text
 
 
-def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choice="auto", timeout_sec=240.0):
+def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choice="auto", timeout_sec=240.0, include_usage=False):
     """Yield caller-facing SSE as recorded DOM snapshots arrive.
 
     The extension posts full snapshots, not provider token events. The server
@@ -2645,7 +2645,8 @@ def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choic
             if status == JobState.COMPLETED.value:
                 result_text = normalize_stream_snapshot(result.get("assistant") or "")
                 response_dict, _ = build_browser_response_payload(
-                    {"result": result}, route, tool_choice
+                    {"result": result, "message": (job or {}).get("message") or full_prompt},
+                    route, tool_choice,
                 )
                 final_choice = (response_dict.get("choices") or [{}])[0]
                 final_message = final_choice.get("message") or {}
@@ -2689,6 +2690,12 @@ def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choic
                     response_id=response_id,
                     created=stream_base["created"],
                 )
+                if include_usage and response_dict.get("usage"):
+                    # OpenAI streaming contract: with stream_options.include_usage
+                    # the terminal usage chunk carries an empty choices array and
+                    # arrives after the finish_reason chunk, before [DONE].
+                    usage_chunk = dict(stream_base, choices=[], usage=response_dict["usage"])
+                    yield f"data: {json.dumps(usage_chunk, separators=(',', ':'))}\n\n"
                 yield build_sse_done()
                 return
 
@@ -3128,7 +3135,7 @@ def get_capabilities():
             "presence_penalty": "accepted_passthrough", "user": "accepted_passthrough",
             "tools": "capability_gated", "tool_choice": "capability_gated",
             "phantom_relay": "optional_extension_namespace",
-            "stream_options": "not_implemented", "response_format": "text_only",
+            "stream_options": "include_usage_supported", "response_format": "text_only",
             "n": "not_implemented", "seed": "not_implemented",
             "logprobs": "not_implemented", "top_logprobs": "not_implemented",
             "modalities": "not_implemented", "audio": "not_implemented",
@@ -4335,6 +4342,10 @@ def chat_completions():
     # generating; waiting for /browser/result here would turn stream mode into
     # a delayed single-chunk response.
     if bool(stream):
+        stream_options = body.get("stream_options")
+        include_usage = bool(
+            isinstance(stream_options, dict) and stream_options.get("include_usage")
+        )
         return Response(
             iter_live_browser_sse(
                 job,
@@ -4343,6 +4354,7 @@ def chat_completions():
                 full_prompt=full_prompt,
                 tool_choice=tool_choice,
                 timeout_sec=timeout_sec,
+                include_usage=include_usage,
             ),
             mimetype="text/event-stream",
             headers={
