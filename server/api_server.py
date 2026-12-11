@@ -2285,26 +2285,26 @@ def normalize_stream_snapshot(value):
     import re
     footer = re.compile(r'^本回答由\s*AI\s*生成[，,。]?内容仅供参考[，,。]?请仔细甄别[。！!]?$')
     out = []
-    for raw in str(value or '').replace('\\r\\n', '\\n').replace('\\r', '\\n').split('\\n'):
-        line = raw.replace('\\u00a0', ' ').replace('\\u200b', '').strip()
+    for raw in str(value or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        line = raw.replace('\u00a0', ' ').replace('\u200b', '').strip()
         if not line:
             out.append('')
             continue
-        compact = re.sub(r'\\s+', ' ', line).strip()
+        compact = re.sub(r'\s+', ' ', line).strip()
         if footer.match(compact):
             continue
-        if re.match(r'^(?:正在)?(?:思考|深度思考|推理|分析)(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:思考|深度思考|推理|分析)(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:正在)?(?:阅读|读取|浏览|查看)(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:阅读|读取|浏览|查看)(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:正在)?(?:搜索|检索|查找)(?:几篇文章|一些文章|资料|网页)?(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:搜索|检索|查找)(?:几篇文章|一些文章|资料|网页)?(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:thinking|reasoning|searching|browsing|reading|loading)(?:\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:thinking|reasoning|searching|browsing|reading|loading)(?:\.\.\.|…)?$', compact, re.I):
             continue
         out.append(line)
     while out and not out[0].strip(): out.pop(0)
     while out and not out[-1].strip(): out.pop()
-    return '\\n'.join(out)
+    return '\n'.join(out)
 
 def stream_snapshot_delta(previous, incoming):
     previous = str(previous or '')
@@ -3030,7 +3030,7 @@ def message_content(value):
     return "" if value is None else str(value)
 
 def approx_tokens(text):
-    cn=sum(1 for c in text if '\\u4e00'<=c<='\\u9fff')
+    cn=sum(1 for c in text if '\u4e00'<=c<='\u9fff')
     return int(cn/1.5+(len(text)-cn)/4)
 
 _TRACE_STORE_CACHE = {"db_path": None, "store": None}
