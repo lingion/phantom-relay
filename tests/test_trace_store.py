@@ -4,6 +4,7 @@ import pathlib
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -73,10 +74,15 @@ def test_error_markers_map_to_error_level(tmp_path):
 def test_jsonl_migration_imports_and_archives(tmp_path):
     legacy = tmp_path / "page-trace.jsonl"
     epoch = time.time() - 3600
+    # ISO 时间戳必须相对当前时间生成: 写死的历史日期会随日历推进超出
+    # default_ttl(7 天), 构造函数末尾的 cleanup 会把 probe 条目删掉,
+    # 测试在 2026-08-25 之后必然变红(时间炸弹)。此处锁的是 ISO 字符串
+    # 解析与迁移行为, 不是某个具体日期。
+    iso_recent = datetime.fromtimestamp(epoch + 600, tz=timezone.utc).isoformat()
     lines = [
         json.dumps({"source": "api", "kind": "browser_wake_requested", "time": epoch}),
         json.dumps({"source": "phantom-relay-background", "kind": "probe",
-                    "time": "2026-08-18T07:42:28.315Z"}),
+                    "time": iso_recent}),
         "not json at all",
     ]
     legacy.write_text("\n".join(lines) + "\n", encoding="utf-8")
