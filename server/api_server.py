@@ -4147,7 +4147,13 @@ def chat_completions():
             "invalid_request_error", "invalid_json", 400
         )
         return jsonify(err), code
-    
+    if not isinstance(body, dict):
+        err, code = build_openai_error(
+            "Request body must be a JSON object",
+            "invalid_request_error", "invalid_body", 400
+        )
+        return jsonify(err), code
+
     model_id = body.get('model', '')
     if not model_id:
         err, code = build_openai_error(
@@ -4161,6 +4167,18 @@ def chat_completions():
         err, code = build_openai_error(
             "Missing required field: messages",
             "invalid_request_error", "missing_field", 400
+        )
+        return jsonify(err), code
+    if not isinstance(raw_messages, list):
+        err, code = build_openai_error(
+            "messages must be a list of message objects",
+            "invalid_request_error", "invalid_messages", 400
+        )
+        return jsonify(err), code
+    if not all(isinstance(item, dict) for item in raw_messages):
+        err, code = build_openai_error(
+            "each message must be a JSON object with role and content",
+            "invalid_request_error", "invalid_messages", 400
         )
         return jsonify(err), code
     
@@ -4181,21 +4199,10 @@ def chat_completions():
         )
         return jsonify(err), code
     
-    # Build Message objects from raw messages
-    from server.protocol import Message as ProtoMessage
-    messages = []
-    for m in raw_messages:
-        content = m.get('content', '')
-        if isinstance(content, list):
-            text_parts = [p.get('text', '') for p in content if p.get('type') == 'text']
-            content = '\n'.join(text_parts)
-        messages.append(ProtoMessage(
-            role=m.get('role', 'user'),
-            content=str(content) if content else '',
-            name=m.get('name'),
-            tool_call_id=m.get('tool_call_id'),
-            tool_calls=m.get('tool_calls'),
-        ))
+    # Build Message objects through the shared robust normalizer: it accepts
+    # string content parts, skips non-dict parts, and lowercases roles, so a
+    # malformed-but-recoverable payload cannot crash the request path.
+    messages = normalize_messages(raw_messages)
     
     # Build browser prompt
     browser_text = messages_to_text(messages)
@@ -4208,6 +4215,14 @@ def chat_completions():
     
     # Inject tool definitions
     raw_tools = body.get('tools', [])
+    if raw_tools is None:
+        raw_tools = []
+    if not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools):
+        err, code = build_openai_error(
+            "tools must be a list of tool objects",
+            "invalid_request_error", "invalid_tools", 400
+        )
+        return jsonify(err), code
     if raw_tools and not route.capabilities.supports_tool_calling:
         err, code = build_openai_error(
             f"Model '{route.id}' does not support tool calling",
