@@ -2553,15 +2553,18 @@ def build_browser_response_payload(job, route, tool_choice="auto"):
     elif tool_choice != "none":
         tool_calls = extract_tool_calls(result_text)
 
+    prompt_text = str((job or {}).get("message") or "")
     if tool_calls:
         response = text_to_openai_response(
             text="", model=route.id, tool_calls=tool_calls,
             stream=False, finish_reason="tool_calls",
+            prompt_text=prompt_text,
         )
     else:
         response = text_to_openai_response(
             text=result_text, model=route.id,
             stream=False, finish_reason="stop",
+            prompt_text=prompt_text,
         )
     return dataclasses.asdict(response), result_text
 

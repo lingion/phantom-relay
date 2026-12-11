@@ -289,12 +289,16 @@ def text_to_openai_response(
     stream: bool = False,
     finish_reason: str = "stop",
     system_fingerprint: str | None = None,
+    prompt_text: str | None = None,
 ) -> OpenAIResponse:
     response_id = f"chatcmpl-{_short_uuid()}"
     created = int(time.time())
 
     tool_calls = tool_calls or []
-    prompt_tokens = estimate_tokens(text) if text else 0
+    # prompt_text carries the real input transcript when the caller knows it;
+    # legacy callers without it keep the historical completion-based estimate.
+    prompt_source = text if prompt_text is None else prompt_text
+    prompt_tokens = estimate_tokens(prompt_source) if prompt_source else 0
     completion_tokens = estimate_tokens(text) if text else 0
 
     if tool_calls:
