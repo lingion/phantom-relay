@@ -2641,20 +2641,45 @@ def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choic
 
             if status == JobState.COMPLETED.value:
                 result_text = normalize_stream_snapshot(result.get("assistant") or "")
-                final_delta = stream_snapshot_delta(emitted_snapshot, result_text)
-                if final_delta:
+                response_dict, _ = build_browser_response_payload(
+                    {"result": result}, route, tool_choice
+                )
+                final_choice = (response_dict.get("choices") or [{}])[0]
+                final_message = final_choice.get("message") or {}
+                final_tool_calls = final_message.get("tool_calls") or []
+                if final_tool_calls:
+                    # A tool call is the final answer, not stream text. The DOM
+                    # snapshots may have transiently shown the raw tool_json
+                    # while generating; the terminal chunk must carry
+                    # delta.tool_calls per the OpenAI streaming contract so SDK
+                    # clients can reconstruct the call instead of receiving
+                    # raw JSON as assistant content.
+                    stream_calls = []
+                    for index, call in enumerate(final_tool_calls):
+                        stream_calls.append({
+                            "index": index,
+                            "id": call.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                            "type": "function",
+                            "function": call.get("function") or {},
+                        })
                     yield text_to_sse_chunk(
-                        delta_content=final_delta,
+                        tool_calls_delta=stream_calls,
                         model=stream_base["model"],
                         response_id=response_id,
                         created=stream_base["created"],
                     )
-                response_dict, _ = build_browser_response_payload(
-                    {"result": result}, route, tool_choice
-                )
+                else:
+                    final_delta = stream_snapshot_delta(emitted_snapshot, result_text)
+                    if final_delta:
+                        yield text_to_sse_chunk(
+                            delta_content=final_delta,
+                            model=stream_base["model"],
+                            response_id=response_id,
+                            created=stream_base["created"],
+                        )
                 if request_key:
                     complete_idempotency(request_key, response_dict)
-                finish_reason = (response_dict.get("choices") or [{}])[0].get("finish_reason") or "stop"
+                finish_reason = final_choice.get("finish_reason") or "stop"
                 yield text_to_sse_chunk(
                     model=stream_base["model"],
                     finish_reason=finish_reason,
