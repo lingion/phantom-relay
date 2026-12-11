@@ -2334,11 +2334,35 @@ def stream_snapshot_delta(previous, incoming):
         suffix = incoming[cursor:]
         return suffix if suffix.strip() else ''
 
-    max_len = min(len(previous), len(incoming))
-    for n in range(max_len, 0, -1):
-        if previous[-n:] == incoming[:n]:
-            return incoming[n:]
-    return incoming
+    return incoming[_longest_suffix_prefix_overlap(previous, incoming):]
+
+
+def _longest_suffix_prefix_overlap(previous, incoming):
+    """Length of the longest suffix of previous that equals a prefix of incoming.
+
+    KMP automaton over incoming, fed with previous: one linear pass replaces
+    the old descending O(n^2) slice-compare loop, which took ~900ms for a
+    50KB full-page rewrite while holding BROWSER_LOCK. Semantics are identical
+    to scanning n from min(len(previous), len(incoming)) down to 1.
+    """
+    m = len(incoming)
+    if not m or not previous:
+        return 0
+    pi = [0] * m
+    k = 0
+    for i in range(1, m):
+        while k and incoming[i] != incoming[k]:
+            k = pi[k - 1]
+        if incoming[i] == incoming[k]:
+            k += 1
+        pi[i] = k
+    k = 0
+    for char in previous:
+        while k == m or (k and char != incoming[k]):
+            k = pi[k - 1]
+        if char == incoming[k]:
+            k += 1
+    return k
 
 def _validate_job_actor_locked(body, require_claimed=True):
     jid = str(body.get("job_id") or "")
