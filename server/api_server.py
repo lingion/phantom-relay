@@ -3987,16 +3987,22 @@ def browser_result():
         meta = (job.get("request_meta") or {})
         key = str(meta.get("idempotency_key") or "")
         if key:
-            assistant = str(body.get("assistant") or "")
             model_name = str(body.get("model") or job.get("model") or "")
-            prompt_text = str(job.get("message") or "")
-            pt = approx_tokens(prompt_text); ct = approx_tokens(assistant)
-            complete_idempotency(key, {
-                "id":f"chatcmpl-{job['id']}","object":"chat.completion","created":int(time.time()),"model":model_name,
-                "choices":[{"index":0,"message":openai_assistant_message(result),
-                            "finish_reason":"tool_calls" if result.get("tool_call") else "stop"}],
-                "usage":{"prompt_tokens":pt,"completion_tokens":ct,"total_tokens":pt+ct+0},
-            })
+            # The replay cache must be built by the same payload builder the
+            # original requester uses; a hand-rolled shape here diverged on
+            # fenced tool_json answers (stop vs tool_calls) and usage math.
+            route = _routes.get(model_name)
+            if route is None:
+                route = ModelRoute(
+                    id=model_name, name=model_name, owned_by="user",
+                    domain=str(job.get("domain") or ""),
+                    url=str(job.get("target_url") or ""),
+                    api="browser", capabilities=ModelCapabilities(),
+                    selectors={}, cost={},
+                )
+            tool_choice = meta.get("tool_choice") or "auto"
+            response_dict, _ = build_browser_response_payload(job, route, tool_choice)
+            complete_idempotency(key, response_dict)
         threading.Thread(
             target=save_conversation,
             args=(actor_job.get("message", ""), body.get("assistant", ""),
