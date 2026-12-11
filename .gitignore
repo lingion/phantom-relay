@@ -37,3 +37,6 @@ docs/regression/rounds/*.log
 
 # Generated extension package
 phantom-relay.zip
+
+# Local virtualenv
+.venv/
