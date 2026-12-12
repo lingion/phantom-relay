@@ -2285,26 +2285,26 @@ def normalize_stream_snapshot(value):
     import re
     footer = re.compile(r'^本回答由\s*AI\s*生成[，,。]?内容仅供参考[，,。]?请仔细甄别[。！!]?$')
     out = []
-    for raw in str(value or '').replace('\\r\\n', '\\n').replace('\\r', '\\n').split('\\n'):
-        line = raw.replace('\\u00a0', ' ').replace('\\u200b', '').strip()
+    for raw in str(value or '').replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        line = raw.replace('\u00a0', ' ').replace('\u200b', '').strip()
         if not line:
             out.append('')
             continue
-        compact = re.sub(r'\\s+', ' ', line).strip()
+        compact = re.sub(r'\s+', ' ', line).strip()
         if footer.match(compact):
             continue
-        if re.match(r'^(?:正在)?(?:思考|深度思考|推理|分析)(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:思考|深度思考|推理|分析)(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:正在)?(?:阅读|读取|浏览|查看)(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:阅读|读取|浏览|查看)(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:正在)?(?:搜索|检索|查找)(?:几篇文章|一些文章|资料|网页)?(?:中|\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:正在)?(?:搜索|检索|查找)(?:几篇文章|一些文章|资料|网页)?(?:中|\.\.\.|…)?$', compact, re.I):
             continue
-        if re.match(r'^(?:thinking|reasoning|searching|browsing|reading|loading)(?:\\.\\.\\.|…)?$', compact, re.I):
+        if re.match(r'^(?:thinking|reasoning|searching|browsing|reading|loading)(?:\.\.\.|…)?$', compact, re.I):
             continue
         out.append(line)
     while out and not out[0].strip(): out.pop(0)
     while out and not out[-1].strip(): out.pop()
-    return '\\n'.join(out)
+    return '\n'.join(out)
 
 def stream_snapshot_delta(previous, incoming):
     previous = str(previous or '')
@@ -2334,11 +2334,35 @@ def stream_snapshot_delta(previous, incoming):
         suffix = incoming[cursor:]
         return suffix if suffix.strip() else ''
 
-    max_len = min(len(previous), len(incoming))
-    for n in range(max_len, 0, -1):
-        if previous[-n:] == incoming[:n]:
-            return incoming[n:]
-    return incoming
+    return incoming[_longest_suffix_prefix_overlap(previous, incoming):]
+
+
+def _longest_suffix_prefix_overlap(previous, incoming):
+    """Length of the longest suffix of previous that equals a prefix of incoming.
+
+    KMP automaton over incoming, fed with previous: one linear pass replaces
+    the old descending O(n^2) slice-compare loop, which took ~900ms for a
+    50KB full-page rewrite while holding BROWSER_LOCK. Semantics are identical
+    to scanning n from min(len(previous), len(incoming)) down to 1.
+    """
+    m = len(incoming)
+    if not m or not previous:
+        return 0
+    pi = [0] * m
+    k = 0
+    for i in range(1, m):
+        while k and incoming[i] != incoming[k]:
+            k = pi[k - 1]
+        if incoming[i] == incoming[k]:
+            k += 1
+        pi[i] = k
+    k = 0
+    for char in previous:
+        while k == m or (k and char != incoming[k]):
+            k = pi[k - 1]
+        if char == incoming[k]:
+            k += 1
+    return k
 
 def _validate_job_actor_locked(body, require_claimed=True):
     jid = str(body.get("job_id") or "")
@@ -2553,20 +2577,23 @@ def build_browser_response_payload(job, route, tool_choice="auto"):
     elif tool_choice != "none":
         tool_calls = extract_tool_calls(result_text)
 
+    prompt_text = str((job or {}).get("message") or "")
     if tool_calls:
         response = text_to_openai_response(
             text="", model=route.id, tool_calls=tool_calls,
             stream=False, finish_reason="tool_calls",
+            prompt_text=prompt_text,
         )
     else:
         response = text_to_openai_response(
             text=result_text, model=route.id,
             stream=False, finish_reason="stop",
+            prompt_text=prompt_text,
         )
     return dataclasses.asdict(response), result_text
 
 
-def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choice="auto", timeout_sec=240.0):
+def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choice="auto", timeout_sec=240.0, include_usage=False):
     """Yield caller-facing SSE as recorded DOM snapshots arrive.
 
     The extension posts full snapshots, not provider token events. The server
@@ -2641,26 +2668,58 @@ def iter_live_browser_sse(job, route, request_key="", full_prompt="", tool_choic
 
             if status == JobState.COMPLETED.value:
                 result_text = normalize_stream_snapshot(result.get("assistant") or "")
-                final_delta = stream_snapshot_delta(emitted_snapshot, result_text)
-                if final_delta:
+                response_dict, _ = build_browser_response_payload(
+                    {"result": result, "message": (job or {}).get("message") or full_prompt},
+                    route, tool_choice,
+                )
+                final_choice = (response_dict.get("choices") or [{}])[0]
+                final_message = final_choice.get("message") or {}
+                final_tool_calls = final_message.get("tool_calls") or []
+                if final_tool_calls:
+                    # A tool call is the final answer, not stream text. The DOM
+                    # snapshots may have transiently shown the raw tool_json
+                    # while generating; the terminal chunk must carry
+                    # delta.tool_calls per the OpenAI streaming contract so SDK
+                    # clients can reconstruct the call instead of receiving
+                    # raw JSON as assistant content.
+                    stream_calls = []
+                    for index, call in enumerate(final_tool_calls):
+                        stream_calls.append({
+                            "index": index,
+                            "id": call.get("id") or f"call_{uuid.uuid4().hex[:12]}",
+                            "type": "function",
+                            "function": call.get("function") or {},
+                        })
                     yield text_to_sse_chunk(
-                        delta_content=final_delta,
+                        tool_calls_delta=stream_calls,
                         model=stream_base["model"],
                         response_id=response_id,
                         created=stream_base["created"],
                     )
-                response_dict, _ = build_browser_response_payload(
-                    {"result": result}, route, tool_choice
-                )
+                else:
+                    final_delta = stream_snapshot_delta(emitted_snapshot, result_text)
+                    if final_delta:
+                        yield text_to_sse_chunk(
+                            delta_content=final_delta,
+                            model=stream_base["model"],
+                            response_id=response_id,
+                            created=stream_base["created"],
+                        )
                 if request_key:
                     complete_idempotency(request_key, response_dict)
-                finish_reason = (response_dict.get("choices") or [{}])[0].get("finish_reason") or "stop"
+                finish_reason = final_choice.get("finish_reason") or "stop"
                 yield text_to_sse_chunk(
                     model=stream_base["model"],
                     finish_reason=finish_reason,
                     response_id=response_id,
                     created=stream_base["created"],
                 )
+                if include_usage and response_dict.get("usage"):
+                    # OpenAI streaming contract: with stream_options.include_usage
+                    # the terminal usage chunk carries an empty choices array and
+                    # arrives after the finish_reason chunk, before [DONE].
+                    usage_chunk = dict(stream_base, choices=[], usage=response_dict["usage"])
+                    yield f"data: {json.dumps(usage_chunk, separators=(',', ':'))}\n\n"
                 yield build_sse_done()
                 return
 
@@ -3030,7 +3089,7 @@ def message_content(value):
     return "" if value is None else str(value)
 
 def approx_tokens(text):
-    cn=sum(1 for c in text if '\\u4e00'<=c<='\\u9fff')
+    cn=sum(1 for c in text if '\u4e00'<=c<='\u9fff')
     return int(cn/1.5+(len(text)-cn)/4)
 
 _TRACE_STORE_CACHE = {"db_path": None, "store": None}
@@ -3100,7 +3159,7 @@ def get_capabilities():
             "presence_penalty": "accepted_passthrough", "user": "accepted_passthrough",
             "tools": "capability_gated", "tool_choice": "capability_gated",
             "phantom_relay": "optional_extension_namespace",
-            "stream_options": "not_implemented", "response_format": "text_only",
+            "stream_options": "include_usage_supported", "response_format": "text_only",
             "n": "not_implemented", "seed": "not_implemented",
             "logprobs": "not_implemented", "top_logprobs": "not_implemented",
             "modalities": "not_implemented", "audio": "not_implemented",
@@ -3952,16 +4011,22 @@ def browser_result():
         meta = (job.get("request_meta") or {})
         key = str(meta.get("idempotency_key") or "")
         if key:
-            assistant = str(body.get("assistant") or "")
             model_name = str(body.get("model") or job.get("model") or "")
-            prompt_text = str(job.get("message") or "")
-            pt = approx_tokens(prompt_text); ct = approx_tokens(assistant)
-            complete_idempotency(key, {
-                "id":f"chatcmpl-{job['id']}","object":"chat.completion","created":int(time.time()),"model":model_name,
-                "choices":[{"index":0,"message":openai_assistant_message(result),
-                            "finish_reason":"tool_calls" if result.get("tool_call") else "stop"}],
-                "usage":{"prompt_tokens":pt,"completion_tokens":ct,"total_tokens":pt+ct+0},
-            })
+            # The replay cache must be built by the same payload builder the
+            # original requester uses; a hand-rolled shape here diverged on
+            # fenced tool_json answers (stop vs tool_calls) and usage math.
+            route = _routes.get(model_name)
+            if route is None:
+                route = ModelRoute(
+                    id=model_name, name=model_name, owned_by="user",
+                    domain=str(job.get("domain") or ""),
+                    url=str(job.get("target_url") or ""),
+                    api="browser", capabilities=ModelCapabilities(),
+                    selectors={}, cost={},
+                )
+            tool_choice = meta.get("tool_choice") or "auto"
+            response_dict, _ = build_browser_response_payload(job, route, tool_choice)
+            complete_idempotency(key, response_dict)
         threading.Thread(
             target=save_conversation,
             args=(actor_job.get("message", ""), body.get("assistant", ""),
@@ -4119,7 +4184,13 @@ def chat_completions():
             "invalid_request_error", "invalid_json", 400
         )
         return jsonify(err), code
-    
+    if not isinstance(body, dict):
+        err, code = build_openai_error(
+            "Request body must be a JSON object",
+            "invalid_request_error", "invalid_body", 400
+        )
+        return jsonify(err), code
+
     model_id = body.get('model', '')
     if not model_id:
         err, code = build_openai_error(
@@ -4133,6 +4204,18 @@ def chat_completions():
         err, code = build_openai_error(
             "Missing required field: messages",
             "invalid_request_error", "missing_field", 400
+        )
+        return jsonify(err), code
+    if not isinstance(raw_messages, list):
+        err, code = build_openai_error(
+            "messages must be a list of message objects",
+            "invalid_request_error", "invalid_messages", 400
+        )
+        return jsonify(err), code
+    if not all(isinstance(item, dict) for item in raw_messages):
+        err, code = build_openai_error(
+            "each message must be a JSON object with role and content",
+            "invalid_request_error", "invalid_messages", 400
         )
         return jsonify(err), code
     
@@ -4153,21 +4236,10 @@ def chat_completions():
         )
         return jsonify(err), code
     
-    # Build Message objects from raw messages
-    from server.protocol import Message as ProtoMessage
-    messages = []
-    for m in raw_messages:
-        content = m.get('content', '')
-        if isinstance(content, list):
-            text_parts = [p.get('text', '') for p in content if p.get('type') == 'text']
-            content = '\n'.join(text_parts)
-        messages.append(ProtoMessage(
-            role=m.get('role', 'user'),
-            content=str(content) if content else '',
-            name=m.get('name'),
-            tool_call_id=m.get('tool_call_id'),
-            tool_calls=m.get('tool_calls'),
-        ))
+    # Build Message objects through the shared robust normalizer: it accepts
+    # string content parts, skips non-dict parts, and lowercases roles, so a
+    # malformed-but-recoverable payload cannot crash the request path.
+    messages = normalize_messages(raw_messages)
     
     # Build browser prompt
     browser_text = messages_to_text(messages)
@@ -4180,6 +4252,14 @@ def chat_completions():
     
     # Inject tool definitions
     raw_tools = body.get('tools', [])
+    if raw_tools is None:
+        raw_tools = []
+    if not isinstance(raw_tools, list) or not all(isinstance(t, dict) for t in raw_tools):
+        err, code = build_openai_error(
+            "tools must be a list of tool objects",
+            "invalid_request_error", "invalid_tools", 400
+        )
+        return jsonify(err), code
     if raw_tools and not route.capabilities.supports_tool_calling:
         err, code = build_openai_error(
             f"Model '{route.id}' does not support tool calling",
@@ -4292,6 +4372,10 @@ def chat_completions():
     # generating; waiting for /browser/result here would turn stream mode into
     # a delayed single-chunk response.
     if bool(stream):
+        stream_options = body.get("stream_options")
+        include_usage = bool(
+            isinstance(stream_options, dict) and stream_options.get("include_usage")
+        )
         return Response(
             iter_live_browser_sse(
                 job,
@@ -4300,6 +4384,7 @@ def chat_completions():
                 full_prompt=full_prompt,
                 tool_choice=tool_choice,
                 timeout_sec=timeout_sec,
+                include_usage=include_usage,
             ),
             mimetype="text/event-stream",
             headers={

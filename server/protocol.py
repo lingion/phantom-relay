@@ -113,8 +113,40 @@ _FENCED_PATTERN = re.compile(
 )
 
 _BARE_JSON_PATTERN = re.compile(
-    r'\{\s*"tool"\s*:\s*"([^"]+)"\s*,\s*"parameters"\s*:\s*(\{[\s\S]*?\})\s*\}'
+    r'\{\s*"tool"\s*:\s*"([^"]+)"\s*,\s*"parameters"\s*:\s*\{'
 )
+
+
+def _balanced_object_end(text: str, start: int) -> int:
+    """Return the index just past the balanced ``{...}`` beginning at start.
+
+    The non-greedy regex previously used for bare parameters stopped at the
+    first ``}``, truncating nested objects and dropping the whole tool call.
+    A depth scan that ignores braces inside JSON strings handles nesting and
+    literal braces in string values; returns -1 when unbalanced.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return -1
 
 _XML_PATTERN = re.compile(
     r'<tool_call[^>]*>\s*(\{[\s\S]*?\})\s*</tool_call>'
@@ -258,11 +290,21 @@ def extract_tool_calls(text: str) -> list[ParsedToolCall]:
         if parsed:
             return [parsed]
 
-    # Pattern 2: Bare JSON
+    # Pattern 2: Bare JSON — scan the balanced parameters object so nested
+    # objects and literal braces inside strings survive extraction.
     for match in _BARE_JSON_PATTERN.finditer(text):
         tool_name = match.group(1)
+        params_start = match.end() - 1
+        params_end = _balanced_object_end(text, params_start)
+        if params_end < 0:
+            continue
+        # The outer object must close too; a truncated stream cut mid-call
+        # is not a tool call (locked by test_extract_tool_calls_broken_json).
+        rest = text[params_end:].lstrip()
+        if not rest.startswith("}"):
+            continue
         try:
-            params = json.loads(match.group(2))
+            params = json.loads(text[params_start:params_end])
         except json.JSONDecodeError:
             continue
         return [ParsedToolCall(
@@ -289,12 +331,16 @@ def text_to_openai_response(
     stream: bool = False,
     finish_reason: str = "stop",
     system_fingerprint: str | None = None,
+    prompt_text: str | None = None,
 ) -> OpenAIResponse:
     response_id = f"chatcmpl-{_short_uuid()}"
     created = int(time.time())
 
     tool_calls = tool_calls or []
-    prompt_tokens = estimate_tokens(text) if text else 0
+    # prompt_text carries the real input transcript when the caller knows it;
+    # legacy callers without it keep the historical completion-based estimate.
+    prompt_source = text if prompt_text is None else prompt_text
+    prompt_tokens = estimate_tokens(prompt_source) if prompt_source else 0
     completion_tokens = estimate_tokens(text) if text else 0
 
     if tool_calls:
